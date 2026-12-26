@@ -300,16 +300,13 @@ func (f *funcTopQueries) executeTopQueriesSQL(ctx context.Context, cols []topQue
 	}
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return nil, &funcapi.FunctionResponse{Status: 504, Message: "query timed out"}
-		}
-		return nil, &funcapi.FunctionResponse{Status: 500, Message: fmt.Sprintf("query failed: %v", err)}
+		return nil, queryErrorResponse(ctx, err, 500, "query failed")
 	}
 	defer rows.Close()
 
 	data, err := f.scanDynamicRows(rows, cols)
 	if err != nil {
-		return nil, &funcapi.FunctionResponse{Status: 500, Message: err.Error()}
+		return nil, queryErrorResponse(ctx, err, 500, "query failed")
 	}
 	return data, nil
 }
@@ -342,7 +339,10 @@ func (f *funcTopQueries) enrichWithErrorAttribution(ctx context.Context, data []
 			digests = append(digests, digest)
 		}
 		if len(digests) > 0 {
-			errorStatus, errorDetails = collectMySQLErrorDetailsForDigests(ctx, f.router.deps, f.router.cfg, f.router.log, digests)
+			// The error columns are optional: their queries share the collector timeout to not hold the rows for long.
+			errCtx, cancel := context.WithTimeout(ctx, f.router.cfg.Timeout.Duration())
+			defer cancel()
+			errorStatus, errorDetails = collectMySQLErrorDetailsForDigests(errCtx, f.router.deps, f.router.log, digests)
 		} else {
 			errorStatus = mysqlErrorAttrNoData
 		}
