@@ -29,6 +29,15 @@ DynCfg consists of several API layers:
 2. **High-level API**: Simplified API for internal plugins and modules
 3. **External Plugin API**: Used by external plugins like go.d.plugin
 
+### Saved configurations
+
+Saving over an existing file writes a temporary file next to it and renames it over the old one.
+If the save fails, the previous file stays in place and the Agent logs the error. The save fails if the
+Agent cannot write the file, create a file in its directory, or keep its owner, group and permission
+bits. ACLs are not copied. A crash during the save can leave a `.dyncfg-XXXXXX` file, which the startup
+scan ignores. A first save writes the file directly and removes it if the write fails. A crash during a
+first save can leave an incomplete file.
+
 ## Integration Approaches
 
 There are two main ways to integrate with DynCfg:

@@ -16,21 +16,33 @@ void dyncfg_file_delete(const char *id) {
     unlink(filename);
 }
 
-void dyncfg_file_save(const char *id, DYNCFG *df) {
-    CLEAN_CHAR_P *escaped_id = dyncfg_escape_id_for_filename(id);
-    char filename[FILENAME_MAX];
-    snprintfz(filename, sizeof(filename), "%s/%s.dyncfg", dyncfg_globals.dir, escaped_id);
+// Call it right after the failure: it logs errno. A failed save logs its first error only.
+static bool save_error(const char *action, const char *filename) {
+    nd_log(NDLS_DAEMON, NDLP_ERR, "DYNCFG: cannot %s '%s'", action, filename);
+    return false;
+}
 
-    FILE *fp = fopen(filename, "w");
-    if(!fp) {
-        nd_log(NDLS_DAEMON, NDLP_ERR, "DYNCFG: cannot create file '%s'", filename);
-        return;
-    }
+// Keeps the owner, the group and the permission bits. ACLs are not copied.
+static bool copy_access(int fd, const struct stat *old) {
+    struct stat st;
+    if(fstat(fd, &st) != 0)
+        return false;
+    if((st.st_uid != old->st_uid || st.st_gid != old->st_gid) && fchown(fd, old->st_uid, old->st_gid) != 0)
+        return false;
+    return fchmod(fd, old->st_mode & 0777) == 0;
+}
 
-    df->dyncfg.modified_ut = now_realtime_usec();
-    if(!df->dyncfg.created_ut)
-        df->dyncfg.created_ut = df->dyncfg.modified_ut;
+// What a successful save changes in the node. Nothing serializes the saves with
+// the other changes of a node, so only these are copied back to it.
+struct saved_marks {
+    usec_t created_ut;
+    usec_t modified_ut;
+    uint32_t saves;
+};
 
+// Always closes fp. Success means the complete record reached the storage.
+static bool write_record(FILE *fp, const char *filename, const char *id, const DYNCFG *df,
+                         const struct saved_marks *marks, const struct stat *old) {
     fprintf(fp, "version=%zu\n", DYNCFG_VERSION);
     fprintf(fp, "id=%s\n", id);
 
@@ -47,11 +59,11 @@ void dyncfg_file_save(const char *id, DYNCFG *df) {
     fprintf(fp, "source_type=%s\n", dyncfg_id2source_type(df->dyncfg.source_type));
     fprintf(fp, "source=%s\n", string2str(df->dyncfg.source));
 
-    fprintf(fp, "created=%"PRIu64"\n", df->dyncfg.created_ut);
-    fprintf(fp, "modified=%"PRIu64"\n", df->dyncfg.modified_ut);
+    fprintf(fp, "created=%"PRIu64"\n", marks->created_ut);
+    fprintf(fp, "modified=%"PRIu64"\n", marks->modified_ut);
     fprintf(fp, "sync=%s\n", df->sync ? "true" : "false");
     fprintf(fp, "user_disabled=%s\n", df->dyncfg.user_disabled ? "true" : "false");
-    fprintf(fp, "saves=%"PRIu32"\n", ++df->dyncfg.saves);
+    fprintf(fp, "saves=%"PRIu32"\n", marks->saves);
 
     fprintf(fp, "cmds=");
     dyncfg_cmds2fp(df->cmds, fp);
@@ -64,7 +76,112 @@ void dyncfg_file_save(const char *id, DYNCFG *df) {
         fwrite(buffer_tostring(df->dyncfg.payload), 1, buffer_strlen(df->dyncfg.payload), fp);
     }
 
-    fclose(fp);
+    bool ok = true;
+    if(ferror(fp) || fflush(fp) != 0)
+        ok = save_error("write", filename);
+    else if(old && !copy_access(fileno(fp), old))
+        ok = save_error("keep the owner, the group and the permissions of", filename);
+    else if(fsync(fileno(fp)) != 0)
+        ok = save_error("write", filename);
+
+    if(fclose(fp) != 0 && ok)
+        ok = save_error("write", filename);
+    return ok;
+}
+
+static void remove_partial(const char *filename) {
+    if(unlink(filename) != 0)
+        nd_log(NDLS_DAEMON, NDLP_ERR, "DYNCFG: cannot remove incomplete file '%s'", filename);
+}
+
+static bool create_record(const char *filename, const char *id, const DYNCFG *df,
+                          const struct saved_marks *marks) {
+    FILE *fp = fopen(filename, "wb");
+    if(!fp)
+        return save_error("create", filename);
+    if(write_record(fp, filename, id, df, marks, NULL))
+        return true;
+    remove_partial(filename);
+    return false;
+}
+
+// Resolves symlinks, so that the link survives and its target is replaced.
+// rename() needs access only to the directory: keep refusing a record that
+// the Agent cannot write. On failure, errno tells if the record is missing.
+static bool find_record(const char *filename, char target[PATH_MAX], struct stat *st) {
+    if(!realpath(filename, target))
+        return false;
+    int fd = open(target, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+    if(fd == -1)
+        return false;
+    int error = 0;
+    if(fstat(fd, st) != 0)
+        error = errno;
+    else if(!S_ISREG(st->st_mode))
+        error = EINVAL;
+    close(fd);
+    errno = error;
+    return !error;
+}
+
+// The old record stays intact until the new one is complete.
+static bool replace_record(const char *target, const struct stat *old, const char *id, const DYNCFG *df,
+                           const struct saved_marks *marks) {
+    // The name must not depend on the ID, which can use all of NAME_MAX, or
+    // end in ".dyncfg", so that a scan ignores what a crash leaves behind.
+    char tmp[PATH_MAX];
+    int len = snprintf(tmp, sizeof(tmp), "%.*s/.dyncfg-XXXXXX", (int)(strrchr(target, '/') - target), target);
+    if(len < 0 || (size_t)len >= sizeof(tmp)) {
+        errno = ENAMETOOLONG;
+        return save_error("create a temporary file for", target);
+    }
+
+    int fd = mkstemp(tmp);
+    if(fd == -1)
+        return save_error("create a temporary file for", target);
+
+    FILE *fp = fdopen(fd, "wb");
+    if(!fp) {
+        save_error("create a temporary file for", target);
+        close(fd);
+    }
+    else if(write_record(fp, target, id, df, marks, old)) {
+        if(os_rename(tmp, target) == 0)
+            return true;
+        save_error("rename the new file over", target);
+    }
+    remove_partial(tmp);
+    return false;
+}
+
+void dyncfg_file_save(const char *id, DYNCFG *df) {
+    CLEAN_CHAR_P *escaped_id = dyncfg_escape_id_for_filename(id);
+    char filename[FILENAME_MAX];
+    snprintfz(filename, sizeof(filename), "%s/%s.dyncfg", dyncfg_globals.dir, escaped_id);
+
+    struct saved_marks marks = {
+        .created_ut = df->dyncfg.created_ut,
+        .modified_ut = now_realtime_usec(),
+        .saves = df->dyncfg.saves + 1,
+    };
+    if(!marks.created_ut)
+        marks.created_ut = marks.modified_ut;
+
+    char target[PATH_MAX];
+    struct stat old;
+    bool saved = false;
+    if(find_record(filename, target, &old))
+        saved = replace_record(target, &old, id, df, &marks);
+    else if(errno == ENOENT)
+        saved = create_record(filename, id, df, &marks);
+    else
+        save_error("open for writing", filename);
+
+    if(saved) {
+        df->dyncfg.created_ut = marks.created_ut;
+        df->dyncfg.modified_ut = marks.modified_ut;
+        df->dyncfg.saves = marks.saves;
+    }
 }
 
 bool dyncfg_file_read_payload(FILE *fp, BUFFER *payload, size_t expected_size) {
