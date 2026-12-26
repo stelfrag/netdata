@@ -168,6 +168,8 @@ fi
 
 case "${pid}" in
     *[!0-9]*) fatal "Invalid pid '${pid}'";;
+    "" | *[1-9]*) ;;
+    *) fatal "Invalid pid '${pid}'";; # only zeros
 esac
 
 # -----------------------------------------------------------------------------
@@ -200,6 +202,7 @@ proc_pid_fdinfo_iff() {
 # print the pids listed in a cgroup.procs file, one per line
 # cgroup.procs is a regular file with one decimal pid per line and is never a symbolic link,
 # so a link is not read and any other line is ignored.
+# The kernel shows processes outside the reader's pid namespace as 0. They are skipped too: 'lsns -p 0' lists every namespace.
 cgroup_procs_pids() {
     local f="${1}" p content
 
@@ -215,8 +218,8 @@ cgroup_procs_pids() {
     printf '%s\n' "${content}" | while IFS= read -r p
     do
         case "${p}" in
-            "" | *[!0-9]*) ;;
-            *) echo "${p}";;
+            *[!0-9]*) ;;
+            *[1-9]*) echo "${p}";;
         esac
     done
 
